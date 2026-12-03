@@ -734,6 +734,79 @@ func TestTextValueAndPointerTimeLayout(t *testing.T) {
 	require.Nil(t, badTime.Start)
 }
 
+func TestCollectionDefaults(t *testing.T) {
+	type config struct {
+		Ports  []int             `default:"[80,443]"`
+		Labels map[string]string `default:"{\"env\":\"dev\"}"`
+	}
+	var cfg config
+	require.NoError(t, Struct(&cfg))
+	require.Equal(t, []int{80, 443}, cfg.Ports)
+	require.Equal(t, map[string]string{"env": "dev"}, cfg.Labels)
+	cfg = config{Ports: []int{}, Labels: map[string]string{}}
+	require.NoError(t, Struct(&cfg))
+	require.Equal(t, []int{}, cfg.Ports)
+	require.Equal(t, map[string]string{}, cfg.Labels)
+	var bad struct {
+		Ports *[]int `default:"[80,false]"`
+	}
+	require.ErrorContains(t, Struct(&bad), "Ports")
+	require.Nil(t, bad.Ports)
+}
+
+func TestCollectionDive(t *testing.T) {
+	type server struct {
+		Port  int               `defaults:"8080"`
+		Peers map[string]server `defaults:"dive"`
+	}
+	peers := map[string]server{}
+	peers["self"] = server{Peers: peers}
+	type cfgType struct {
+		List  []server           `defaults:"dive"`
+		Refs  []*server          `defaults:"dive"`
+		Peers map[string]server  `defaults:"dive"`
+		Named map[string]*server `defaults:"dive"`
+	}
+	cfg := cfgType{List: []server{{}, {Port: 1234}}, Refs: []*server{nil, {}}, Peers: peers, Named: map[string]*server{"nil": nil, "node": {}}}
+	// Bound this cyclic fixture so a regression reports a normal test failure.
+	guard := func(path string, _ reflect.Value, _ string) (bool, error) {
+		if strings.Count(path, ".") > 6 {
+			return false, errors.New("unexpected recursion at " + path)
+		}
+		return false, nil
+	}
+	require.NoError(t, Struct(&cfg, WithTagName("defaults"), WithSetters(append(DefaultSetters(), guard)...)))
+	require.Equal(t, 8080, cfg.List[0].Port)
+	require.Equal(t, 1234, cfg.List[1].Port)
+	require.Nil(t, cfg.Refs[0])
+	require.Equal(t, 8080, cfg.Refs[1].Port)
+	require.Equal(t, 8080, cfg.Peers["self"].Port)
+	require.Nil(t, cfg.Named["nil"])
+	require.Equal(t, 8080, cfg.Named["node"].Port)
+	var empty cfgType
+	require.NoError(t, Struct(&empty, WithTagName("defaults")))
+	require.Nil(t, empty.List)
+	require.Nil(t, empty.Peers)
+}
+
+func TestCollectionDiveErrorPaths(t *testing.T) {
+	type server struct {
+		Port int `default:"invalid"`
+	}
+	list := struct {
+		Servers []server `default:"dive"`
+	}{[]server{{}}}
+	require.ErrorContains(t, Struct(&list), "Servers[0].Port")
+	index := struct {
+		Servers map[string]server `default:"dive"`
+	}{map[string]server{"api": {}}}
+	require.ErrorContains(t, Struct(&index), "Servers[api].Port")
+	invalid := struct {
+		Ports []int `default:"dive"`
+	}{[]int{80}}
+	require.ErrorContains(t, Struct(&invalid), "Ports")
+}
+
 func TestDiveWithPromotedTextDecoder(t *testing.T) {
 	type nested struct {
 		*big.Int

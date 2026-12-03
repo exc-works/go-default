@@ -584,6 +584,33 @@ func TestStruct_InvalidInput(t *testing.T) {
 	}
 }
 
+func TestStruct_UnexportedEmbeddedStruct(t *testing.T) {
+	type embedded struct {
+		Value string `default:"filled"`
+	}
+	t.Run("value", func(t *testing.T) {
+		var cfg struct {
+			embedded `default:"dive"`
+		}
+		require.NoError(t, Struct(&cfg))
+		require.Equal(t, "filled", cfg.Value)
+	})
+	t.Run("existing pointer", func(t *testing.T) {
+		cfg := struct {
+			*embedded `default:"dive"`
+		}{&embedded{}}
+		require.NoError(t, Struct(&cfg))
+		require.Equal(t, "filled", cfg.Value)
+	})
+	t.Run("nil pointer", func(t *testing.T) {
+		var cfg struct {
+			*embedded `default:"dive"`
+		}
+		require.ErrorContains(t, Struct(&cfg), "embedded")
+		require.Nil(t, cfg.embedded)
+	})
+}
+
 func TestStruct_UnexportedField(t *testing.T) {
 	var cfg struct {
 		Nested struct {

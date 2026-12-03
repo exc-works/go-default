@@ -195,23 +195,29 @@ func Struct(input any, opts ...Option) error {
 
 	walk := structWalk{
 		cfg:         cfg,
-		activeNodes: make(map[any]bool),
+		activeNodes: make(map[structNode]bool),
 		activeTypes: make(map[reflect.Type]int),
 	}
 	return walk.fillStruct("", v, "")
 }
 
+// An embedded struct may share its address with its parent.
+type structNode struct {
+	typ  reflect.Type
+	addr uintptr
+}
+
 // Each call to Struct tracks only the ancestors of the field being filled.
 type structWalk struct {
 	cfg         *Config
-	activeNodes map[any]bool
+	activeNodes map[structNode]bool
 	activeTypes map[reflect.Type]int
 }
 
 func (w *structWalk) fillStruct(deepName string, value reflect.Value, tagValue string) error {
 	if value.Type().Elem().Kind() == reflect.Struct {
 		t := value.Type().Elem()
-		node := value.Elem().Addr().Interface()
+		node := structNode{typ: t, addr: value.Pointer()}
 		if w.activeNodes[node] {
 			return nil
 		}
@@ -235,6 +241,14 @@ func (w *structWalk) fillStruct(deepName string, value reflect.Value, tagValue s
 				continue
 			}
 			if !fieldValue.CanSet() {
+				// An unexported embedded struct can still have writable promoted fields.
+				embedded := reflect.Indirect(fieldValue)
+				if field.Anonymous && embedded.Kind() == reflect.Struct {
+					if err := w.fillStruct(path, embedded.Addr(), tagValue); err != nil {
+						return err
+					}
+					continue
+				}
 				return fmt.Errorf("cannot set default value for %s, field is not settable", path)
 			}
 

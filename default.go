@@ -43,21 +43,31 @@ func DurationSetter(path string, fieldValue reflect.Value, value string) (set bo
 // The default layout is time.RFC3339, you can specify a custom layout by separating the value with a semicolon.
 // For example, "Fri, 10 Jan 2025 17:20:00 UTC;Mon, 02 Jan 2006 15:04:05 MST"
 func TimeSetter(path string, fieldValue reflect.Value, value string) (set bool, err error) {
-	if fieldValue.Type() != reflect.TypeOf(time.Time{}) {
+	switch fieldValue.Type() {
+	case reflect.TypeOf(time.Time{}):
+		if !fieldValue.Interface().(time.Time).IsZero() {
+			return true, nil
+		}
+	case reflect.TypeOf((*time.Time)(nil)):
+		if !fieldValue.IsNil() {
+			return true, nil
+		}
+	default:
 		return false, nil
 	}
-	if !fieldValue.Interface().(time.Time).IsZero() {
-		return true, nil // already set
+	text, layout, custom := strings.Cut(value, ";")
+	if !custom {
+		layout = time.RFC3339
 	}
-	values := strings.Split(value, ";")
-	if len(values) == 1 {
-		values = append(values, time.RFC3339)
-	}
-	t, err := time.Parse(values[1], values[0])
+	t, err := time.Parse(layout, text)
 	if err != nil {
-		return false, fmt.Errorf("cannot set default value for %s, parse %s to %s failed", path, value, fieldValue.Type().String())
+		return false, fmt.Errorf("cannot set default value for %s, parse %s to %s failed: %w", path, value, fieldValue.Type(), err)
 	}
-	fieldValue.Set(reflect.ValueOf(t))
+	if fieldValue.Kind() == reflect.Pointer {
+		fieldValue.Set(reflect.ValueOf(&t))
+	} else {
+		fieldValue.Set(reflect.ValueOf(t))
+	}
 	return true, nil
 }
 
@@ -122,32 +132,39 @@ func ByteSliceSetter(path string, fieldValue reflect.Value, value string) (set b
 	return true, nil
 }
 
-// TextUnmarshalerSetter set the default value for encoding.TextUnmarshaler
-//
-// The field must be a pointer to a type that implements encoding.TextUnmarshaler
-func TextUnmarshalerSetter(path string, fieldValue reflect.Value, value string) (set bool, err error) {
-	switch fieldValue.Type().Kind() {
-	case reflect.Pointer:
-		if !fieldValue.Type().Implements(reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()) {
-			return false, nil
-		}
-		if !fieldValue.IsNil() {
-			return true, nil // already set
-		}
-		parsed := reflect.New(fieldValue.Type().Elem())
-		if err := parsed.Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(value)); err != nil {
-			return false, fmt.Errorf("cannot set default value for %s, unmarshal %s failed", path, value)
-		}
-		fieldValue.Set(parsed)
-		return true, nil
-	default:
+// TextUnmarshalerSetter parses a default using the field type's text decoder.
+func TextUnmarshalerSetter(path string, fieldValue reflect.Value, value string) (bool, error) {
+	t := fieldValue.Type()
+	isPointer := t.Kind() == reflect.Pointer
+	if isPointer {
+		t = t.Elem()
+	}
+	// A value struct tagged for traversal may inherit a decoder from an embedded field.
+	if !isPointer && t.Kind() == reflect.Struct && value == "dive" {
 		return false, nil
 	}
+	if !reflect.PointerTo(t).Implements(reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()) {
+		return false, nil
+	}
+	if !fieldValue.IsZero() {
+		return true, nil
+	}
+	parsed := reflect.New(t)
+	if err := parsed.Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(value)); err != nil {
+		return false, fmt.Errorf("cannot set default value for %s, unmarshal %s failed: %w", path, value, err)
+	}
+	if isPointer {
+		fieldValue.Set(parsed)
+	} else {
+		fieldValue.Set(parsed.Elem())
+	}
+	return true, nil
 }
 
 type Config struct {
-	TagName string          // default tag name
-	Setters []DefaultSetter // default setters to convert string to specific type
+	NilOnlyScalarPointers bool
+	TagName               string          // default tag name
+	Setters               []DefaultSetter // default setters to convert string to specific type
 }
 
 type Option func(cfg *Config)
@@ -163,6 +180,13 @@ func WithTagName(tagName string) Option {
 func WithSetters(setters ...DefaultSetter) Option {
 	return func(cfg *Config) {
 		cfg.Setters = setters
+	}
+}
+
+// WithNilOnlyScalarPointers preserves existing pointers to scalar values, including zero values.
+func WithNilOnlyScalarPointers() Option {
+	return func(cfg *Config) {
+		cfg.NilOnlyScalarPointers = true
 	}
 }
 
@@ -230,14 +254,14 @@ func (w *structWalk) fillStruct(deepName string, value reflect.Value, tagValue s
 
 		for i := 0; i < t.NumField(); i++ {
 			field := t.Field(i)
-			tagValue := field.Tag.Get(w.cfg.TagName)
-			if tagValue == "" {
+			tagValue, present := field.Tag.Lookup(w.cfg.TagName)
+			if !present {
 				continue
 			}
 			fieldValue := value.Elem().Field(i)
 
 			path := path(deepName, field.Name)
-			if !isDefault(fieldValue) {
+			if !w.shouldFill(fieldValue) {
 				continue
 			}
 			if !fieldValue.CanSet() {
@@ -260,7 +284,7 @@ func (w *structWalk) fillStruct(deepName string, value reflect.Value, tagValue s
 		// not a pointer to a struct, fill the value by setters or set directly
 		// e.g. *int, *string
 		value = value.Elem()
-		if !isDefault(value) {
+		if !w.shouldFill(value) {
 			return nil
 		}
 		set, err := applySetters(deepName, value, tagValue, w.cfg.Setters)
@@ -291,7 +315,12 @@ func (w *structWalk) fillSome(path string, fieldValue reflect.Value, tagValue st
 			if w.activeTypes[elem] > 0 {
 				return nil
 			}
-			fieldValue.Set(reflect.New(elem))
+			parsed := reflect.New(elem)
+			if err := w.fillStruct(path, parsed, tagValue); err != nil {
+				return err
+			}
+			fieldValue.Set(parsed)
+			return nil
 		}
 		return w.fillStruct(path, fieldValue, tagValue)
 	case reflect.Struct:
@@ -301,20 +330,25 @@ func (w *structWalk) fillSome(path string, fieldValue reflect.Value, tagValue st
 	}
 }
 
-func isDefault(fieldValue reflect.Value) bool {
-	switch fieldValue.Type().Kind() {
-	case reflect.String,
+func isScalar(kind reflect.Kind) bool {
+	switch kind {
+	case reflect.String, reflect.Bool,
 		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-		reflect.Float32, reflect.Float64,
-		reflect.Bool:
-		return fieldValue.IsZero()
-	case reflect.Struct, reflect.Pointer:
+		reflect.Float32, reflect.Float64:
 		return true
-	case reflect.Slice, reflect.Map:
-		return fieldValue.Len() == 0
+	}
+	return false
+}
+
+func (w *structWalk) shouldFill(field reflect.Value) bool {
+	switch field.Kind() {
+	case reflect.Pointer:
+		return field.IsNil() || !w.cfg.NilOnlyScalarPointers || !isScalar(field.Type().Elem().Kind())
+	case reflect.Map, reflect.Slice:
+		return field.Len() == 0
 	default:
-		return true
+		return !isScalar(field.Kind()) || field.IsZero()
 	}
 }
 

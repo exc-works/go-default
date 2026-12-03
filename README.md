@@ -117,6 +117,9 @@ Nested Nested `default:"dive"`
 }
 ```
 
+When traversing tagged struct pointers, `Struct` fills existing nodes and stops a branch if it reaches the same node twice on that path.
+A nil pointer is allocated only if its target struct type is absent from the current path. For example, in a linked list with a tagged `Next *Node` field, existing nodes receive defaults and the tail stays nil.
+
 #### Custom Tag Name
 
 You can configure the tag name using options:

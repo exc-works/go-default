@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const diveTagValue = "dive"
+
 var (
 	ErrNotPointer = errors.New("input must be a pointer to a struct")
 )
@@ -141,7 +143,7 @@ func TextUnmarshalerSetter(path string, fieldValue reflect.Value, value string) 
 		t = t.Elem()
 	}
 	// A value struct tagged for traversal may inherit a decoder from an embedded field.
-	if !isPointer && t.Kind() == reflect.Struct && value == "dive" {
+	if !isPointer && t.Kind() == reflect.Struct && value == diveTagValue {
 		return false, nil
 	}
 	if !reflect.PointerTo(t).Implements(reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()) {
@@ -347,7 +349,7 @@ func (w *structWalk) shouldFill(field reflect.Value, tag string) bool {
 	case reflect.Pointer:
 		return field.IsNil() || !w.cfg.NilOnlyScalarPointers || !isScalar(field.Type().Elem().Kind())
 	case reflect.Map, reflect.Slice:
-		return field.Len() == 0 || tag == "dive"
+		return field.Len() == 0 || tag == diveTagValue
 	default:
 		return !isScalar(field.Kind()) || field.IsZero()
 	}
@@ -417,7 +419,7 @@ func (w *structWalk) diveCollection(path string, field reflect.Value) error {
 func (w *structWalk) setValue(path string, fieldValue reflect.Value, value string) error {
 	switch fieldValue.Type().Kind() {
 	case reflect.Map, reflect.Slice:
-		if value == "dive" {
+		if value == diveTagValue {
 			return w.diveCollection(path, fieldValue)
 		}
 		if !fieldValue.IsNil() {

@@ -212,6 +212,14 @@ func fillStruct(deepName string, value reflect.Value, tagValue string, cfg *Conf
 				continue
 			}
 			if !fieldValue.CanSet() {
+				// An unexported embedded struct can still have writable promoted fields.
+				embedded := reflect.Indirect(fieldValue)
+				if field.Anonymous && embedded.Kind() == reflect.Struct {
+					if err := fillStruct(path, embedded.Addr(), tagValue, cfg); err != nil {
+						return err
+					}
+					continue
+				}
 				return fmt.Errorf("cannot set default value for %s, field is not settable", path)
 			}
 

@@ -104,6 +104,7 @@ The following types are supported out of the box:
 - `*net.IPAddr`
 - `[]byte`
 - zero-valued fields of type `T` and nil fields of type `*T` when `*T` implements `encoding.TextUnmarshaler`, such as `big.Int` and `*big.Int`
+- slices and maps with JSON defaults
 
 > Note: The pointer types are supported for all the above types.
 
@@ -113,6 +114,24 @@ By default, scalar defaults apply to zero values, including a zero reached throu
 When decoding configuration into plain scalar fields, call `Struct` before decoding so an explicit `false`, `0`, or empty string can override the default.
 
 For pointer fields, you can decode first and call `godefault.Struct(&cfg, godefault.WithNilOnlyScalarPointers())`. A nil scalar pointer receives its default. An existing pointer keeps its value, including an explicit zero. A nil `*string` with the tag `default:""` receives a pointer to the empty string. Fields without the configured tag are skipped.
+
+#### Collections
+
+```go
+type Server struct {
+	Port int `default:"8080"`
+}
+
+type Config struct {
+	Ports   []int             `default:"[80,443]"`
+	Labels  map[string]string `default:"{\"env\":\"dev\"}"`
+	Servers []Server          `default:"dive"`
+}
+```
+
+A JSON default initializes a nil slice or map. An explicitly initialized empty collection keeps its contents. Byte slices use the existing hex or base64 format.
+
+Use `default:"dive"` on a slice or map to apply field defaults to its existing struct elements or struct pointers. For example, a zero `Port` in `Servers[0]` receives `8080`. Nil elements stay nil. A nil collection stays nil.
 
 #### Nested Structs
 

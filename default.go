@@ -4,6 +4,7 @@ import (
 	"encoding"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 )
+
+const diveTagValue = "dive"
 
 var (
 	ErrNotPointer = errors.New("input must be a pointer to a struct")
@@ -140,7 +143,7 @@ func TextUnmarshalerSetter(path string, fieldValue reflect.Value, value string) 
 		t = t.Elem()
 	}
 	// A value struct tagged for traversal may inherit a decoder from an embedded field.
-	if !isPointer && t.Kind() == reflect.Struct && value == "dive" {
+	if !isPointer && t.Kind() == reflect.Struct && value == diveTagValue {
 		return false, nil
 	}
 	if !reflect.PointerTo(t).Implements(reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()) {
@@ -261,7 +264,7 @@ func (w *structWalk) fillStruct(deepName string, value reflect.Value, tagValue s
 			fieldValue := value.Elem().Field(i)
 
 			path := path(deepName, field.Name)
-			if !w.shouldFill(fieldValue) {
+			if !w.shouldFill(fieldValue, tagValue) {
 				continue
 			}
 			if !fieldValue.CanSet() {
@@ -284,7 +287,7 @@ func (w *structWalk) fillStruct(deepName string, value reflect.Value, tagValue s
 		// not a pointer to a struct, fill the value by setters or set directly
 		// e.g. *int, *string
 		value = value.Elem()
-		if !w.shouldFill(value) {
+		if !w.shouldFill(value, tagValue) {
 			return nil
 		}
 		set, err := applySetters(deepName, value, tagValue, w.cfg.Setters)
@@ -294,7 +297,7 @@ func (w *structWalk) fillStruct(deepName string, value reflect.Value, tagValue s
 		if set {
 			return nil
 		}
-		return setDefault(deepName, value, tagValue)
+		return w.setValue(deepName, value, tagValue)
 	}
 	return nil
 }
@@ -326,7 +329,7 @@ func (w *structWalk) fillSome(path string, fieldValue reflect.Value, tagValue st
 	case reflect.Struct:
 		return w.fillStruct(path, fieldValue.Addr(), tagValue)
 	default:
-		return setDefault(path, fieldValue, tagValue)
+		return w.setValue(path, fieldValue, tagValue)
 	}
 }
 
@@ -341,19 +344,92 @@ func isScalar(kind reflect.Kind) bool {
 	return false
 }
 
-func (w *structWalk) shouldFill(field reflect.Value) bool {
+func (w *structWalk) shouldFill(field reflect.Value, tag string) bool {
 	switch field.Kind() {
 	case reflect.Pointer:
 		return field.IsNil() || !w.cfg.NilOnlyScalarPointers || !isScalar(field.Type().Elem().Kind())
 	case reflect.Map, reflect.Slice:
-		return field.Len() == 0
+		return field.Len() == 0 || tag == diveTagValue
 	default:
 		return !isScalar(field.Kind()) || field.IsZero()
 	}
 }
 
-func setDefault(path string, fieldValue reflect.Value, value string) error {
+func isStructElement(t reflect.Type) bool {
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.Kind() == reflect.Struct
+}
+
+func (w *structWalk) fillElement(path string, elem reflect.Value) error {
+	if elem.Kind() == reflect.Struct {
+		elem = elem.Addr()
+	}
+	if elem.IsNil() {
+		return nil
+	}
+	return w.fillStruct(path, elem, "")
+}
+
+func (w *structWalk) diveCollection(path string, field reflect.Value) error {
+	if !isStructElement(field.Type().Elem()) {
+		return fmt.Errorf("cannot dive into %s, expected struct elements in %s", path, field.Type())
+	}
+	if field.Kind() == reflect.Slice {
+		for i := 0; i < field.Len(); i++ {
+			if err := w.fillElement(fmt.Sprintf("%s[%d]", path, i), field.Index(i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// Map values are copied for writeback, so detect cycles using the map itself.
+	node := structNode{typ: field.Type(), addr: field.Pointer()}
+	if w.activeNodes[node] {
+		return nil
+	}
+	w.activeNodes[node] = true
+	defer delete(w.activeNodes, node)
+
+	iter := field.MapRange()
+	for iter.Next() {
+		key, elem := iter.Key(), iter.Value()
+		elemPath := fmt.Sprintf("%s[%v]", path, key.Interface())
+		if elem.Kind() == reflect.Pointer {
+			if err := w.fillElement(elemPath, elem); err != nil {
+				return err
+			}
+			continue
+		}
+		// Go cannot replace a map entry whose key contains NaN.
+		if key.Interface() != key.Interface() {
+			return fmt.Errorf("cannot update %s, map key does not equal itself", elemPath)
+		}
+		entry := reflect.New(elem.Type()).Elem()
+		entry.Set(elem)
+		if err := w.fillElement(elemPath, entry); err != nil {
+			return err
+		}
+		field.SetMapIndex(key, entry)
+	}
+	return nil
+}
+
+func (w *structWalk) setValue(path string, fieldValue reflect.Value, value string) error {
 	switch fieldValue.Type().Kind() {
+	case reflect.Map, reflect.Slice:
+		if value == diveTagValue {
+			return w.diveCollection(path, fieldValue)
+		}
+		if !fieldValue.IsNil() {
+			return nil
+		}
+		parsed := reflect.New(fieldValue.Type())
+		if err := json.Unmarshal([]byte(value), parsed.Interface()); err != nil {
+			return fmt.Errorf("cannot set default value for %s: %w", path, err)
+		}
+		fieldValue.Set(parsed.Elem())
 	case reflect.String:
 		fieldValue.SetString(value)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:

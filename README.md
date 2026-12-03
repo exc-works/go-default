@@ -54,7 +54,7 @@ type Foo struct {
 	Base64Bytes    []byte        `default:"SGVsbG8="`
 
 	// Type implemented encoding.TextUnmarshaler
-	BigInt    big.Int    `default:"1234567890"` // Not a pointer can not be set
+	BigInt    big.Int    `default:"1234567890"`
 	BigIntPtr *big.Int   `default:"1234567890987654321"`
 	BigFloat  *big.Float `default:"1.234"`
 
@@ -97,15 +97,22 @@ The following types are supported out of the box:
 - `time.Duration`
 - `time.Time`
 
-> Note: The default layout for `time.Time` is `time.RFC3339`. To use a custom layout, specify the layout in the tag.
+> Note: The default layout for `time.Time` and `*time.Time` is `time.RFC3339`. To use a custom layout, specify the layout in the tag.
 > For example, `default:"Fri, 10 Jan 2025 17:20:00 UTC;Mon, 02 Jan 2006 15:04:05 MST"`.
 
 - `*url.URL`
 - `*net.IPAddr`
 - `[]byte`
-- any type that implements `encoding.TextUnmarshaler`, e.g. `*big.Int`, `*big.Float`
+- zero-valued fields of type `T` and nil fields of type `*T` when `*T` implements `encoding.TextUnmarshaler`, such as `big.Int` and `*big.Int`
 
 > Note: The pointer types are supported for all the above types.
+
+#### Explicit zero values
+
+By default, scalar defaults apply to zero values, including a zero reached through a pointer.
+When decoding configuration into plain scalar fields, call `Struct` before decoding so an explicit `false`, `0`, or empty string can override the default.
+
+For pointer fields, you can decode first and call `godefault.Struct(&cfg, godefault.WithNilOnlyScalarPointers())`. A nil scalar pointer receives its default. An existing pointer keeps its value, including an explicit zero. A nil `*string` with the tag `default:""` receives a pointer to the empty string. Fields without the configured tag are skipped.
 
 #### Nested Structs
 

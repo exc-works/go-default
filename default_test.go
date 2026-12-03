@@ -37,7 +37,7 @@ type Foo struct {
 	Base64Bytes    []byte        `default:"SGVsbG8="`
 
 	// Type implemented encoding.TextUnmarshaler
-	BigInt    big.Int    `default:"1234567890"` // Not a pointer can not be set
+	BigInt    big.Int    `default:"1234567890"`
 	BigIntPtr *big.Int   `default:"1234567890987654321"`
 	BigFloat  *big.Float `default:"1.234"`
 
@@ -78,7 +78,7 @@ func TestStruct(t *testing.T) {
 	require.EqualValues(t, "2600:1400:a::1743:fa93", foo.IPV6.String())
 	require.EqualValues(t, []byte{0x12, 0x34}, foo.HexBytes)
 	require.EqualValues(t, []byte("Hello"), foo.Base64Bytes)
-	require.EqualValues(t, big.NewInt(0).String(), foo.BigInt.String())
+	require.EqualValues(t, "1234567890", foo.BigInt.String())
 	require.EqualValues(t, "1234567890987654321", foo.BigIntPtr.String())
 	require.EqualValues(t, "1.234", foo.BigFloat.String())
 	require.EqualValues(t, "world", foo.Nested.String)
@@ -683,4 +683,66 @@ func TestStruct_RecursivePointers(t *testing.T) {
 			require.Equal(t, "filled", parent.Child.Name)
 		}
 	})
+}
+
+func TestScalarPointerPresence(t *testing.T) {
+	type config struct {
+		Flag    *bool   `default:"true"`
+		Port    *int    `default:"8080"`
+		Name    *string `default:""`
+		Missing *string
+	}
+	cfg := config{Flag: new(bool), Port: new(int)}
+	require.NoError(t, Struct(&cfg, WithNilOnlyScalarPointers()))
+	require.False(t, *cfg.Flag)
+	require.Zero(t, *cfg.Port)
+	require.NotNil(t, cfg.Name)
+	require.Empty(t, *cfg.Name)
+	require.Nil(t, cfg.Missing)
+	require.NoError(t, Struct(&cfg))
+	require.True(t, *cfg.Flag)
+	require.Equal(t, 8080, *cfg.Port)
+	var fresh config
+	require.NoError(t, Struct(&fresh, WithNilOnlyScalarPointers()))
+	require.True(t, *fresh.Flag)
+	require.Equal(t, 8080, *fresh.Port)
+}
+
+func TestTextValueAndPointerTimeLayout(t *testing.T) {
+	var cfg struct {
+		Start  *time.Time `default:"2025-01-10;2006-01-02"`
+		Number big.Int    `default:"123"`
+	}
+	require.NoError(t, Struct(&cfg))
+	require.Equal(t, "2025-01-10", cfg.Start.Format("2006-01-02"))
+	require.Equal(t, "123", cfg.Number.String())
+	cfg.Number.SetInt64(456)
+	start := cfg.Start
+	require.NoError(t, Struct(&cfg))
+	require.Same(t, start, cfg.Start)
+	require.Equal(t, "456", cfg.Number.String())
+
+	var bad struct {
+		Number big.Int `default:"bad"`
+	}
+	require.ErrorContains(t, Struct(&bad), "Number")
+	require.True(t, reflect.ValueOf(bad.Number).IsZero())
+	var badTime struct {
+		Start *time.Time `default:"bad;2006-01-02"`
+	}
+	require.ErrorContains(t, Struct(&badTime), "Start")
+	require.Nil(t, badTime.Start)
+}
+
+func TestDiveWithPromotedTextDecoder(t *testing.T) {
+	type nested struct {
+		*big.Int
+		Port int `default:"8080"`
+	}
+	var cfg struct {
+		Nested nested `default:"dive"`
+	}
+	require.NoError(t, Struct(&cfg))
+	require.Nil(t, cfg.Nested.Int)
+	require.Equal(t, 8080, cfg.Nested.Port)
 }

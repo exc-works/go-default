@@ -558,3 +558,45 @@ func TestStruct_UnsupportedType(t *testing.T) {
 	err := Struct(&foo)
 	require.ErrorContains(t, err, "cannot set default value for Unsupported, no suitable default setter for chan int")
 }
+
+func TestStruct_NumberOverflow(t *testing.T) {
+	for _, input := range []any{
+		&struct {
+			Signed int8 `default:"128"`
+		}{},
+		&struct {
+			Unsigned uint8 `default:"256"`
+		}{},
+		&struct {
+			Float float32 `default:"1e39"`
+		}{},
+	} {
+		require.Error(t, Struct(input))
+		require.True(t, reflect.ValueOf(input).Elem().IsZero())
+	}
+}
+
+func TestStruct_InvalidInput(t *testing.T) {
+	for _, input := range []any{nil, (*Foo)(nil), Foo{}, new(int)} {
+		require.ErrorIs(t, Struct(input), ErrNotPointer)
+	}
+}
+
+func TestStruct_UnexportedField(t *testing.T) {
+	var cfg struct {
+		Nested struct {
+			private int `default:"1"`
+		} `default:"dive"`
+	}
+	require.ErrorContains(t, Struct(&cfg), "Nested.private")
+}
+
+func TestStruct_TextUnmarshalRetry(t *testing.T) {
+	var cfg struct {
+		Value *big.Int `default:"invalid"`
+	}
+	require.Error(t, Struct(&cfg))
+	require.Nil(t, cfg.Value)
+	require.Error(t, Struct(&cfg))
+	require.Nil(t, cfg.Value)
+}

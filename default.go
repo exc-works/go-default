@@ -131,14 +131,14 @@ func TextUnmarshalerSetter(path string, fieldValue reflect.Value, value string) 
 		if !fieldValue.Type().Implements(reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()) {
 			return false, nil
 		}
-		if fieldValue.IsNil() {
-			fieldValue.Set(reflect.New(fieldValue.Type().Elem()))
-		} else {
+		if !fieldValue.IsNil() {
 			return true, nil // already set
 		}
-		if err := fieldValue.Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(value)); err != nil {
+		parsed := reflect.New(fieldValue.Type().Elem())
+		if err := parsed.Interface().(encoding.TextUnmarshaler).UnmarshalText([]byte(value)); err != nil {
 			return false, fmt.Errorf("cannot set default value for %s, unmarshal %s failed", path, value)
 		}
+		fieldValue.Set(parsed)
 		return true, nil
 	default:
 		return false, nil
@@ -189,12 +189,7 @@ func Struct(input any, opts ...Option) error {
 	}
 
 	v := reflect.ValueOf(input)
-	t := v.Type()
-	if t.Kind() != reflect.Pointer {
-		return ErrNotPointer
-	}
-	t = t.Elem()
-	if t.Kind() != reflect.Struct {
+	if v.Kind() != reflect.Pointer || v.Elem().Kind() != reflect.Struct {
 		return ErrNotPointer
 	}
 
@@ -215,6 +210,9 @@ func fillStruct(deepName string, value reflect.Value, tagValue string, cfg *Conf
 			path := path(deepName, field.Name)
 			if !isDefault(fieldValue) {
 				continue
+			}
+			if !fieldValue.CanSet() {
+				return fmt.Errorf("cannot set default value for %s, field is not settable", path)
 			}
 
 			if err := fillSome(path, fieldValue, tagValue, cfg); err != nil {
@@ -290,19 +288,19 @@ func setDefault(path string, fieldValue reflect.Value, value string) error {
 	case reflect.String:
 		fieldValue.SetString(value)
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		i, err := strconv.ParseInt(value, 10, 64)
+		i, err := strconv.ParseInt(value, 10, fieldValue.Type().Bits())
 		if err != nil {
 			return fmt.Errorf("cannot set default value for %s, parse %s to %s failed", path, value, fieldValue.Type().String())
 		}
 		fieldValue.SetInt(i)
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		i, err := strconv.ParseUint(value, 10, 64)
+		i, err := strconv.ParseUint(value, 10, fieldValue.Type().Bits())
 		if err != nil {
 			return fmt.Errorf("cannot set default value for %s, parse %s to %s failed", path, value, fieldValue.Type().String())
 		}
 		fieldValue.SetUint(i)
 	case reflect.Float32, reflect.Float64:
-		f, err := strconv.ParseFloat(value, 64)
+		f, err := strconv.ParseFloat(value, fieldValue.Type().Bits())
 		if err != nil {
 			return fmt.Errorf("cannot set default value for %s, parse %s to %s failed", path, value, fieldValue.Type().String())
 		}

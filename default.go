@@ -193,15 +193,44 @@ func Struct(input any, opts ...Option) error {
 		return ErrNotPointer
 	}
 
-	return fillStruct("", v, "", cfg)
+	walk := structWalk{
+		cfg:         cfg,
+		activeNodes: make(map[structNode]bool),
+		activeTypes: make(map[reflect.Type]int),
+	}
+	return walk.fillStruct("", v, "")
 }
 
-func fillStruct(deepName string, value reflect.Value, tagValue string, cfg *Config) error {
+// An embedded struct may share its address with its parent.
+type structNode struct {
+	typ  reflect.Type
+	addr uintptr
+}
+
+// Each call to Struct tracks only the ancestors of the field being filled.
+type structWalk struct {
+	cfg         *Config
+	activeNodes map[structNode]bool
+	activeTypes map[reflect.Type]int
+}
+
+func (w *structWalk) fillStruct(deepName string, value reflect.Value, tagValue string) error {
 	if value.Type().Elem().Kind() == reflect.Struct {
 		t := value.Type().Elem()
+		node := structNode{typ: t, addr: value.Pointer()}
+		if w.activeNodes[node] {
+			return nil
+		}
+		w.activeNodes[node] = true
+		w.activeTypes[t]++
+		defer func() {
+			delete(w.activeNodes, node)
+			w.activeTypes[t]--
+		}()
+
 		for i := 0; i < t.NumField(); i++ {
 			field := t.Field(i)
-			tagValue := field.Tag.Get(cfg.TagName)
+			tagValue := field.Tag.Get(w.cfg.TagName)
 			if tagValue == "" {
 				continue
 			}
@@ -212,10 +241,18 @@ func fillStruct(deepName string, value reflect.Value, tagValue string, cfg *Conf
 				continue
 			}
 			if !fieldValue.CanSet() {
+				// An unexported embedded struct can still have writable promoted fields.
+				embedded := reflect.Indirect(fieldValue)
+				if field.Anonymous && embedded.Kind() == reflect.Struct {
+					if err := w.fillStruct(path, embedded.Addr(), tagValue); err != nil {
+						return err
+					}
+					continue
+				}
 				return fmt.Errorf("cannot set default value for %s, field is not settable", path)
 			}
 
-			if err := fillSome(path, fieldValue, tagValue, cfg); err != nil {
+			if err := w.fillSome(path, fieldValue, tagValue); err != nil {
 				return err
 			}
 		}
@@ -226,7 +263,7 @@ func fillStruct(deepName string, value reflect.Value, tagValue string, cfg *Conf
 		if !isDefault(value) {
 			return nil
 		}
-		set, err := applySetters(deepName, value, tagValue, cfg.Setters)
+		set, err := applySetters(deepName, value, tagValue, w.cfg.Setters)
 		if err != nil {
 			return err
 		}
@@ -238,8 +275,8 @@ func fillStruct(deepName string, value reflect.Value, tagValue string, cfg *Conf
 	return nil
 }
 
-func fillSome(path string, fieldValue reflect.Value, tagValue string, cfg *Config) error {
-	set, err := applySetters(path, fieldValue, tagValue, cfg.Setters)
+func (w *structWalk) fillSome(path string, fieldValue reflect.Value, tagValue string) error {
+	set, err := applySetters(path, fieldValue, tagValue, w.cfg.Setters)
 	if err != nil {
 		return err
 	}
@@ -247,23 +284,21 @@ func fillSome(path string, fieldValue reflect.Value, tagValue string, cfg *Confi
 		return nil
 	}
 
-	if fieldValue.Type().Kind() == reflect.Pointer {
+	switch fieldValue.Kind() {
+	case reflect.Pointer:
 		if fieldValue.IsNil() {
-			fieldValue.Set(reflect.New(fieldValue.Type().Elem())) // create a new instance
+			elem := fieldValue.Type().Elem()
+			if w.activeTypes[elem] > 0 {
+				return nil
+			}
+			fieldValue.Set(reflect.New(elem))
 		}
-		if err := fillStruct(path, fieldValue, tagValue, cfg); err != nil {
-			return err
-		}
-	} else if fieldValue.Type().Kind() == reflect.Struct {
-		if err := fillStruct(path, fieldValue.Addr(), tagValue, cfg); err != nil {
-			return err
-		}
-	} else {
-		if err := setDefault(path, fieldValue, tagValue); err != nil {
-			return err
-		}
+		return w.fillStruct(path, fieldValue, tagValue)
+	case reflect.Struct:
+		return w.fillStruct(path, fieldValue.Addr(), tagValue)
+	default:
+		return setDefault(path, fieldValue, tagValue)
 	}
-	return nil
 }
 
 func isDefault(fieldValue reflect.Value) bool {

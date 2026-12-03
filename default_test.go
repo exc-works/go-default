@@ -1,11 +1,13 @@
 package go_default
 
 import (
+	"errors"
 	"github.com/stretchr/testify/require"
 	"math/big"
 	"net"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -582,6 +584,33 @@ func TestStruct_InvalidInput(t *testing.T) {
 	}
 }
 
+func TestStruct_UnexportedEmbeddedStruct(t *testing.T) {
+	type embedded struct {
+		Value string `default:"filled"`
+	}
+	t.Run("value", func(t *testing.T) {
+		var cfg struct {
+			embedded `default:"dive"`
+		}
+		require.NoError(t, Struct(&cfg))
+		require.Equal(t, "filled", cfg.Value)
+	})
+	t.Run("existing pointer", func(t *testing.T) {
+		cfg := struct {
+			*embedded `default:"dive"`
+		}{&embedded{}}
+		require.NoError(t, Struct(&cfg))
+		require.Equal(t, "filled", cfg.Value)
+	})
+	t.Run("nil pointer", func(t *testing.T) {
+		var cfg struct {
+			*embedded `default:"dive"`
+		}
+		require.ErrorContains(t, Struct(&cfg), "embedded")
+		require.Nil(t, cfg.embedded)
+	})
+}
+
 func TestStruct_UnexportedField(t *testing.T) {
 	var cfg struct {
 		Nested struct {
@@ -599,4 +628,59 @@ func TestStruct_TextUnmarshalRetry(t *testing.T) {
 	require.Nil(t, cfg.Value)
 	require.Error(t, Struct(&cfg))
 	require.Nil(t, cfg.Value)
+}
+
+func TestStruct_RecursivePointers(t *testing.T) {
+	type Node struct {
+		Next *Node  `default:"dive"`
+		Name string `default:"filled"`
+	}
+	// Fail safely if a regression makes the walker descend past the test fixtures.
+	limitDepth := WithSetters(append(DefaultSetters(), func(path string, _ reflect.Value, _ string) (bool, error) {
+		if strings.Count(path, ".") > 4 {
+			return false, errors.New("unexpected recursion depth at " + path)
+		}
+		return false, nil
+	})...)
+
+	t.Run("finite chain", func(t *testing.T) {
+		tail := &Node{}
+		head := &Node{Next: tail}
+		require.NoError(t, Struct(head, limitDepth))
+		require.Same(t, tail, head.Next)
+		require.Nil(t, tail.Next)
+		require.Equal(t, "filled", head.Name)
+		require.Equal(t, "filled", tail.Name)
+	})
+
+	t.Run("existing cycle", func(t *testing.T) {
+		head := &Node{}
+		tail := &Node{Next: head}
+		head.Next = tail
+		require.NoError(t, Struct(head, limitDepth))
+		require.Same(t, tail, head.Next)
+		require.Same(t, head, tail.Next)
+		require.Equal(t, "filled", head.Name)
+		require.Equal(t, "filled", tail.Name)
+	})
+
+	t.Run("indirect recursion in sibling branches", func(t *testing.T) {
+		type Parent struct {
+			Child *struct {
+				Parent *Parent `default:"dive"`
+				Name   string  `default:"filled"`
+			} `default:"dive"`
+		}
+		var root struct {
+			Left  *Parent `default:"dive"`
+			Right *Parent `default:"dive"`
+		}
+		require.NoError(t, Struct(&root, limitDepth))
+		for _, parent := range []*Parent{root.Left, root.Right} {
+			require.NotNil(t, parent)
+			require.NotNil(t, parent.Child)
+			require.Nil(t, parent.Child.Parent)
+			require.Equal(t, "filled", parent.Child.Name)
+		}
+	})
 }

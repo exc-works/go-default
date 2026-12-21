@@ -108,6 +108,88 @@ The following types are supported out of the box:
 
 > Note: The pointer types are supported for all the above types.
 
+#### Dynamic defaults
+
+Provider lookup is opt-in and scoped to each call to `Struct`. By default, a string
+field tagged `default:"${numCPU}"` keeps its literal value. Enable the built-ins with
+`WithBuiltinProviders()` to resolve references at runtime.
+
+```go
+var cfg struct {
+    ID       string    `default:"${uuid}"`
+    Workers  int       `default:"${gomaxprocs}"`
+    Started  time.Time `default:"${now}"`
+    Address  string    `default:"${ipv4}"`
+}
+err := godefault.Struct(&cfg, godefault.WithBuiltinProviders())
+```
+
+| Provider names | Values |
+| --- | --- |
+| `uuid` | Fresh random UUID v4 per field, in lowercase hyphenated form |
+| `ipv4`, `ipv6`, `mac` | Local IPv4, IPv6 or six-byte MAC address as text |
+| `hostname` | Host name from the operating system |
+| `numCPU`, `gomaxprocs` | Logical CPU count at process startup and current Go parallelism limit |
+| `goos`, `goarch`, `goVersion` | Target OS, architecture and Go runtime version |
+| `pid`, `ppid` | Process ID and parent process ID |
+| `now`, `utcNow` | Local and UTC timestamps in RFC3339Nano format, suitable for `time.Time` |
+| `date` | Local date in `YYYY-MM-DD` format |
+| `unix`, `unixMilli`, `unixMicro`, `unixNano` | Unix timestamps in seconds, milliseconds, microseconds or nanoseconds. Use `int64` fields. |
+| `cwd`, `executable` | Working directory and executable path |
+| `homeDir`, `cacheDir`, `configDir`, `tempDir` | User home, user cache, user configuration and temporary directories |
+
+Each network provider scans active, non-loopback interfaces in ascending index order.
+IP providers take the first global unicast address of the requested family, including
+private addresses and excluding link-local addresses. The MAC provider takes the first
+nonzero unicast MAC. These lookups can select different interfaces, including virtual
+ones. A missing address returns an error. Use `WithProvider` to override the selection
+when a particular interface is required.
+
+#### Custom provider syntax
+
+If your configuration already uses `${...}`, choose different delimiters for all providers.
+
+```go
+var cfg struct {
+    Workers  int    `default:"[[numCPU]]"`
+    Queue    int    `default:"[[queueSize]]"`
+    Template string `default:"${numCPU}"`
+}
+
+err := godefault.Struct(&cfg,
+    godefault.WithBuiltinProviders(),
+    godefault.WithProvider("queueSize", func() (string, error) {
+        return strconv.Itoa(2 * runtime.GOMAXPROCS(0)), nil
+    }),
+    godefault.WithProviderDelimiters("[[", "]]"),
+)
+// cfg.Template retains the literal text ${numCPU}.
+```
+
+`WithProvider` works independently of the built-ins. An explicit registration overrides
+a built-in with the same name in either option order. Only a single reference occupying
+the entire tag is resolved. Text such as `worker-[[numCPU]]` stays literal.
+
+For other syntax, supply a parser that maps a tag to a provider name. Return `false` to
+preserve the tag. This example reserves only `cpu()` and leaves every other value alone.
+
+```go
+var cfg struct {
+    Workers int `default:"cpu()"`
+}
+err := godefault.Struct(&cfg,
+    godefault.WithBuiltinProviders(),
+    godefault.WithProviderParser(func(tag string) (string, bool) {
+        return "numCPU", tag == "cpu()"
+    }),
+)
+```
+
+The last parser or delimiter option wins. The traversal tag `dive` bypasses parsing.
+Each field needing a default calls its provider once and passes the result to the
+usual setters without expanding it again. An unknown provider or a provider error
+returns an error with the field path and provider name.
+
 #### Explicit zero values
 
 By default, scalar defaults apply to zero values, including a zero reached through a pointer.

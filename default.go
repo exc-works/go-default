@@ -18,14 +18,15 @@ import (
 const diveTagValue = "dive"
 
 var (
-	ErrNotPointer = errors.New("input must be a pointer to a struct")
+	ErrNotPointer       = errors.New("input must be a pointer to a struct")
+	textUnmarshalerType = reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()
 )
 
 // DefaultSetter set the default value for a field
 //
 //   - path is the full path of the field, like "foo.bar.baz"
 //   - fieldValue is the reflect.Value of the field
-//   - value is the default value from the tag
+//   - value is the default text after optional provider resolution
 type DefaultSetter func(path string, fieldValue reflect.Value, value string) (set bool, err error)
 
 // DurationSetter set the default value for time.Duration
@@ -146,7 +147,7 @@ func TextUnmarshalerSetter(path string, fieldValue reflect.Value, value string) 
 	if !isPointer && t.Kind() == reflect.Struct && value == diveTagValue {
 		return false, nil
 	}
-	if !reflect.PointerTo(t).Implements(reflect.TypeOf((*encoding.TextUnmarshaler)(nil)).Elem()) {
+	if !reflect.PointerTo(t).Implements(textUnmarshalerType) {
 		return false, nil
 	}
 	if !fieldValue.IsZero() {
@@ -168,6 +169,8 @@ type Config struct {
 	NilOnlyScalarPointers bool
 	TagName               string          // default tag name
 	Setters               []DefaultSetter // default setters to convert string to specific type
+	Providers             map[string]DefaultProvider
+	ProviderParser        ProviderParser
 }
 
 type Option func(cfg *Config)
@@ -207,8 +210,9 @@ func DefaultSetters() []DefaultSetter {
 // Struct set the default value for a struct
 func Struct(input any, opts ...Option) error {
 	cfg := &Config{
-		TagName: "default",
-		Setters: DefaultSetters(),
+		TagName:        "default",
+		Setters:        DefaultSetters(),
+		ProviderParser: delimitedProvider("${", "}"),
 	}
 
 	for _, opt := range opts {
@@ -303,6 +307,21 @@ func (w *structWalk) fillStruct(deepName string, value reflect.Value, tagValue s
 }
 
 func (w *structWalk) fillSome(path string, fieldValue reflect.Value, tagValue string) error {
+	if name, ok := w.cfg.providerName(tagValue); ok {
+		if !needsProvider(fieldValue) {
+			return nil
+		}
+		provider := w.cfg.Providers[name]
+		if provider == nil {
+			return fmt.Errorf("cannot set default value for %s: unknown provider %q", path, name)
+		}
+		resolved, err := provider()
+		if err != nil {
+			return fmt.Errorf("cannot set default value for %s: provider %q: %w", path, name, err)
+		}
+		tagValue = resolved
+	}
+
 	set, err := applySetters(path, fieldValue, tagValue, w.cfg.Setters)
 	if err != nil {
 		return err
